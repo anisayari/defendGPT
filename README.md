@@ -5,7 +5,7 @@ This repository collects everything needed to build a French AI/tech corpus, tra
 The workflow has three pillars:
 
 1. **Data preparation** – convert raw exports (YouTube subtitles, LinkedIn posts, Instagram conversations, Wikipedia articles) into plain text under `data_clean/`.
-2. **Tokenizer training** – learn a BPE tokenizer on the unified cleaned corpus so the upstream model vocabulary matches real usage (précis accents, emoji, etc.).
+2. **Tokenizer training** – learn and test an optional BPE tokenizer independently of the raw-byte Transformer.
 3. **Transformer training** – fine-tune a configurable MiniGPT-like model with live metrics, embedding visualisations and an in-browser chat.
 
 ---
@@ -21,18 +21,23 @@ source .venv/bin/activate
 pip install --upgrade pip
 pip install -r requirements.txt
 
-# Start the Flask server with the most recent run (adjust paths if needed)
-RUN_DIR=$(ls -td trained_models/runs/run-* | head -n1)
-python dashboard/server.py --run-dir "$RUN_DIR" --checkpoint "$RUN_DIR/checkpoint.pt" --port 8000
+# Start locally with or without a previous run
+python dashboard/server.py --port 8000
 ```
 
 This launches the REST API on http://127.0.0.1:8000 with endpoints such as `/metadata`, `/metrics`, `/train`, `/tokenizer/**` and `/chat`.
+
+The API can show logs and clean local subtitles without PyTorch or tokenizers.
+Install those packages for the training, chat and tokenizer controls.
+Use only your own trusted local checkpoints. The API automatically selects the
+most recent run and leaves chat disabled if its checkpoint cannot load.
+Select another run from the dashboard or pass `--run-dir` to choose one at startup.
 
 ### 2. Frontend Dashboard (React + Vite)
 
 ```bash
 cd dashboard/web
-npm install        # first run only
+npm ci             # first run only
 npm run dev        # http://127.0.0.1:5173 (proxy vers le backend)
 ```
 
@@ -51,22 +56,40 @@ python scripts/train_tokenizer.py --name wiki-bpe --input-dir data_clean --vocab
 
 # Lancer un entraînement MiniGPT (adapter les chemins/paramètres)
 python scripts/train_subtitles_transformer.py \
-  --arch-preset mini-gpt \
+  --arch-preset very-small \
   --data-dir data_clean/youtube \
   --extra-data-dir data_clean/fineweb_fr \
   --max-steps 200 \
+  --run-name demo-200 \
   --log-dir trained_models/runs
 
 # Reprendre un run existant en augmentant `max_steps`
 python scripts/train_subtitles_transformer.py \
-  --resume-from trained_models/runs/<run>/checkpoint.pt \
-  --resume-run-dir trained_models/runs/<run> \
+  --resume-run-dir trained_models/runs/demo-200 \
   --max-steps 12000
 ```
 
 Les samples générés pendant l'entraînement sont disponibles dans `trained_models/runs/<run>/samples.txt` et reflétés en direct par la console/back-end.
 
 ---
+
+## Offline verification
+
+Run `python -m unittest discover -s tests -v` from the repository root.
+Tests use temporary synthetic transcripts and models. Training tests require
+PyTorch and run on CPU. The BPE test requires tokenizers. Missing optional
+packages appear as skipped tests.
+
+A training corpus needs at least `2 × (block_size + 1)` bytes to form
+separate training and validation windows. Smaller batches at the end of each
+split are retained. The model generates byte IDs from 0 to 255 even if the
+configured embedding table is larger.
+
+A fresh run needs an unused name. To extend an existing run, specify
+`--resume-run-dir` and a higher total `--max-steps`. The CLI restores the saved
+configuration before applying explicit flags. A graceful stop writes a resumable
+checkpoint. Each checkpoint is replaced atomically. Resume restores model,
+optimizer and step, with a new data iterator.
 
 ## Repository Layout
 
@@ -206,7 +229,7 @@ python scripts/train_tokenizer.py --limit-mb 10 --limit-files 500
 
 Output artefacts:
 
-- `tokenizer.json` – the BPE model (used by the dashboard test widget and downstream inference/training).
+- `tokenizer.json` – the BPE model used by the dashboard tokenizer test widget. The Transformer consumes UTF-8 bytes directly.
 - `metadata.json` – config trace (input directory, vocab size, case handling, duration, number of files).
 
 The dashboard exposes a dedicated **Tokenizer** panel:
@@ -275,9 +298,9 @@ The dashboard > “Tokenizer BPE” mirrors these arguments, tracks progress in 
 ### Train the Transformer
 
 ```bash
-# Quick CLI example (200 steps, mini preset)
+# Quick CLI example (200 steps, very-small preset)
 python scripts/train_subtitles_transformer.py \
-  --arch-preset mini-gpt \
+  --arch-preset very-small \
   --data-dir data_clean/youtube \
   --extra-data-dir data_clean/fineweb_fr \
   --batch-size 16 \
@@ -291,7 +314,7 @@ Les fenêtres sont désormais tirées avec des longueurs variables (min = 50 %
 
 For reproducible end-to-end runs, see `scripts/run_subtitle_pipeline.sh` (honours env vars such as `RUN_NAME`, `TRAIN_STEPS`, `START_DASHBOARD=1`).
 
-> **Max steps must stay > 0** – the dashboard guards against zero/negative values and falls back to defaults when necessary.
+> **Max steps must stay > 0**. Resume requires a total greater than the last saved step.
 
 ---
 
@@ -300,8 +323,7 @@ For reproducible end-to-end runs, see `scripts/run_subtitle_pipeline.sh` (honour
 ### Backend
 
 ```bash
-RUN_DIR=$(ls -td trained_models/runs/run-* | head -n1)
-python dashboard/server.py --run-dir "$RUN_DIR" --checkpoint "$RUN_DIR/checkpoint.pt" --port 8000
+python dashboard/server.py --port 8000
 ```
 
 Endpoints include:

@@ -1,7 +1,26 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import Plot from './components/Plot.jsx';
 import './styles.css';
+
+// The dashboard can clean data and train a tokenizer without loading Plotly.
+const LazyPlot = React.lazy(() => import('./components/Plot.jsx'));
+
+class Plot extends React.Component {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    if (this.state.failed) return <p role="alert">Graphique indisponible. Rechargez la page pour réessayer.</p>;
+    return (
+      <React.Suspense fallback={<p role="status">Chargement du graphique…</p>}>
+        <LazyPlot {...this.props} />
+      </React.Suspense>
+    );
+  }
+}
 
 const METADATA_REFRESH_MS = 6000;
 const LOSS_REFRESH_MS = 4000;
@@ -10,6 +29,10 @@ const VISUAL_REFRESH_MS = 5000;
 async function fetchJson(url, options) {
   const response = await fetch(url, options);
   if (!response.ok) {
+    if (response.headers.get('content-type')?.includes('application/json')) {
+      const details = await response.json();
+      throw new Error(details.error || response.statusText);
+    }
     const text = await response.text();
     throw new Error(text || `${response.status} ${response.statusText}`);
   }
@@ -19,6 +42,7 @@ async function fetchJson(url, options) {
 const INT_FIELDS = new Set([
   'max_steps',
   'batch_size',
+  'embed_dim',
   'num_layers',
   'num_heads',
   'ff_hidden_dim',
@@ -598,6 +622,7 @@ const TRAINING_FIELDS = [
 ];
 
 function TokenizerPanel({
+  disabled,
   config,
   job,
   onConfigChange,
@@ -626,6 +651,7 @@ function TokenizerPanel({
   return (
     <section>
       <h2>Tokenizer BPE</h2>
+      {disabled && <p>Installez le module Python tokenizers pour entraîner ou tester un tokenizer.</p>}
       <div className="small">
         Nettoie d'abord Wikipedia, puis entraîne un tokenizer BPE pour calibrer vocabulaire et architecture.
       </div>
@@ -686,7 +712,7 @@ function TokenizerPanel({
             {message ? ` · ${message}` : ''}
           </div>
         </div>
-        <button type="button" onClick={onStart} disabled={isRunning}>
+        <button type="button" onClick={onStart} disabled={disabled || isRunning}>
           {isRunning ? 'Entraînement en cours…' : 'Entraîner le tokenizer'}
         </button>
       </div>
@@ -725,7 +751,7 @@ function TokenizerPanel({
           placeholder="Entrez une phrase pour visualiser la tokenisation..."
         />
         <div className="tokenizer-test-actions">
-          <button type="button" onClick={onTest} disabled={testing || !testInput.trim()}>
+          <button type="button" onClick={onTest} disabled={disabled || testing || !testInput.trim()}>
             {testing ? 'Tokenisation…' : 'Tester le tokenizer'}
           </button>
         </div>
@@ -888,7 +914,7 @@ function ArchitectureBuilder({ config, presets = {}, onConfigChange, onApplyPres
             <div className="value">{formatNumber(vocabSize)}</div>
             <button type="button" onClick={() => increment('vocab_size', 1024, 256)}>+</button>
           </div>
-          <small>Dimension du tokenizer (BPE ou byte-pair).</small>
+          <small>Dimensions du modèle. La génération utilise les 256 valeurs d’octet.</small>
         </div>
       </div>
       <div className="architecture-preview">
@@ -1085,7 +1111,9 @@ function buildSummaryFromConfig(config) {
   const layerNormProjParams = layerNormDim === embedDim ? 0 : embedDim * layerNormDim + layerNormDim;
   const layerNormFinalParams = layerNormProjParams + layerNormDim * 2;
   const headProjParams = headDim === layerNormDim ? 0 : layerNormDim * headDim + headDim;
-  const headParams = headDim * vocabSize + headProjParams;
+  // TinyTransformerLM ties the head to the embedding when no projection is needed.
+  const shareEmbedding = layerNormDim === embedDim && headDim === embedDim;
+  const headParams = shareEmbedding ? 0 : headDim * vocabSize + headProjParams;
 
   const attentionWeights = embedDim * embedDim * 3;
   const attentionBias = embedDim * 3;
@@ -1860,7 +1888,7 @@ function LogitPanel({ records }) {
   );
 }
 
-function ChatPanel({ defaults, onSend }) {
+function ChatPanel({ defaults, onSend, disabled }) {
   const [context, setContext] = useState('');
   const [prompt, setPrompt] = useState('');
   const [maxTokens, setMaxTokens] = useState(defaults.max_new_tokens ?? 120);
@@ -1868,37 +1896,50 @@ function ChatPanel({ defaults, onSend }) {
   const [topK, setTopK] = useState(defaults.top_k ?? 50);
   const [status, setStatus] = useState('Tapez un message pour lancer la génération.');
   const [isLoading, setIsLoading] = useState(false);
+  const sending = useRef(false);
 
   useEffect(() => {
     setMaxTokens(defaults.max_new_tokens ?? 120);
     setTemperature(defaults.temperature ?? 0.8);
     setTopK(defaults.top_k ?? 50);
-  }, [defaults]);
+  }, [defaults.max_new_tokens, defaults.temperature, defaults.top_k]);
 
   const send = async () => {
+    if (disabled || sending.current) return;
     const trimmedPrompt = prompt.trim();
     if (!trimmedPrompt) {
       setStatus('Veuillez saisir un message.');
       return;
     }
+    const count = Number(maxTokens);
+    const temp = Number(temperature);
+    const k = Number(topK);
+    if (!Number.isInteger(count) || count < 1 || count > 2048 ||
+        !Number.isFinite(temp) || temp < 0.05 || temp > 2 ||
+        topK === '' || !Number.isInteger(k) || k < 0 || k > 256) {
+      setStatus('Choisissez 1 à 2048 tokens, une température entre 0,05 et 2 et un top-k de 0 à 256.');
+      return;
+    }
+    sending.current = true;
     setIsLoading(true);
     setStatus('Génération en cours...');
     try {
       const response = await onSend({
         context,
         prompt: trimmedPrompt,
-        max_new_tokens: Number(maxTokens) || defaults.max_new_tokens || 120,
-        temperature: Number(temperature) || defaults.temperature || 0.8,
-        top_k: Number(topK) || defaults.top_k || 50,
+        max_new_tokens: count,
+        temperature: temp,
+        top_k: k,
       });
       const baseContext = context.trimEnd();
       const updatedContext = `${baseContext}${baseContext ? '\n' : ''}Utilisateur: ${trimmedPrompt}\nAssistant: ${response.generated_text || ''}`;
       setContext(updatedContext);
-      setPrompt('');
+      setPrompt((draft) => draft === prompt ? '' : draft);
       setStatus(response.generated_text || '(réponse vide)');
     } catch (err) {
       setStatus(`Erreur: ${err.message}`);
     } finally {
+      sending.current = false;
       setIsLoading(false);
     }
   };
@@ -1911,6 +1952,7 @@ function ChatPanel({ defaults, onSend }) {
           <label className="label" htmlFor="chat-context">Historique</label>
           <textarea
             id="chat-context"
+            readOnly={isLoading}
             value={context}
             onChange={(event) => setContext(event.target.value)}
             placeholder={'Assistant: Bonjour !\nUtilisateur: Salut, comment puis-je t\'utiliser ?\n'}
@@ -1968,13 +2010,13 @@ function ChatPanel({ defaults, onSend }) {
           />
         </div>
         <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'flex-end' }}>
-          <button type="button" onClick={send} disabled={isLoading}>
+          <button type="button" onClick={send} disabled={disabled || isLoading}>
             {isLoading ? 'Génération...' : 'Envoyer'}
           </button>
         </div>
       </div>
       <div className="chat-output" role="status" aria-live="polite" style={{ marginTop: '1rem' }}>
-        {status}
+        {disabled ? 'Sélectionnez un run avec un checkpoint chargé.' : status}
       </div>
     </section>
   );
@@ -1982,6 +2024,24 @@ function ChatPanel({ defaults, onSend }) {
 
 function App() {
   const [metadata, setMetadata] = useState(null);
+  const [selecting, setSelecting] = useState(false);
+  const activeSelection = useRef(false);
+  const pendingTasks = useRef(new Set());
+  const refreshes = useRef({});
+
+  // Discard poll responses from a previous run or an older request.
+  const poll = useCallback(async (url) => {
+    if (activeSelection.current) return null;
+    const token = Symbol(url);
+    refreshes.current[url] = token;
+    try {
+      const result = await fetchJson(url);
+      return refreshes.current[url] === token ? result : null;
+    } catch (error) {
+      if (refreshes.current[url] === token) throw error;
+      return null;
+    }
+  }, []);
   const [metrics, setMetrics] = useState({ train: [], val: [] });
   const [visuals, setVisuals] = useState([]);
   const [selectedVisualIndex, setSelectedVisualIndex] = useState(0);
@@ -2034,7 +2094,8 @@ function App() {
   const currentRunPath = metadata?.current_run_path || null;
   const trainingPresets = availablePresets;
   const availableTokenizers = metadata?.tokenizers || [];
-  const resumeDisabled = jobs.training?.status === 'running';
+  const trainingDisabled = !metadata || selecting || metadata.capabilities?.training === false;
+  const resumeDisabled = trainingDisabled || jobs.training?.status === 'running';
   const canResumeRun = Boolean(metadata?.checkpoint_path);
   const extraDirOptions = useMemo(() => {
     const catalog = metadata?.data_catalog || {};
@@ -2196,8 +2257,11 @@ function App() {
     setIsTestingTokenizer(false);
     setPendingRun({ path: pendingPath, run_name: runName, status: 'pending' });
     setRunSelectValue(pendingPath);
-    setMetadata(null);
-    setJobs((prev) => ({ ...prev, training: null }));
+    refreshes.current = {};
+    setMetadata((previous) => ({
+      ...previous, run: null, current_run: null, current_run_path: null, model: null,
+      checkpoint_loaded: false, checkpoint_path: null, model_summary: null,
+    }));
     setMetrics({ train: [], val: [] });
     setVisuals([]);
     setSelectedVisualIndex(0);
@@ -2211,13 +2275,13 @@ function App() {
 
   const loadMetadata = useCallback(async () => {
     try {
-      const payload = await fetchJson('/metadata');
+      const payload = await poll('/metadata');
+      if (!payload) return;
       const runsList = payload.runs || [];
       let match = null;
       if (pendingRun) {
         match = runsList.find((run) => {
           if (pendingRun.run_name && run.run_name === pendingRun.run_name) return true;
-          if (pendingRun.run_name && run.path && run.path.includes(pendingRun.run_name)) return true;
           return false;
         });
         if (match) {
@@ -2229,7 +2293,7 @@ function App() {
       if (newRunPending && pendingRun && !match) {
         setJobs({
           data: payload.jobs?.data || {},
-          training: null,
+          training: payload.jobs?.training || null,
           tokenizer: payload.jobs?.tokenizer || null,
         });
         return;
@@ -2267,7 +2331,7 @@ function App() {
     } catch (err) {
       setStatusMessage(`Impossible de charger les métadonnées: ${err.message}`);
     }
-  }, [seedSource, seedTrainingConfig, tokenizerSeedSource, seedTokenizerConfig, newRunPending, pendingRun]);
+  }, [poll, seedSource, seedTrainingConfig, tokenizerSeedSource, seedTokenizerConfig, newRunPending, pendingRun]);
 
   const loadMetrics = useCallback(async () => {
     if (newRunPending || (runSelectValue && runSelectValue.startsWith('pending://'))) {
@@ -2275,7 +2339,8 @@ function App() {
       return;
     }
     try {
-      const payload = await fetchJson('/metrics');
+      const payload = await poll('/metrics');
+      if (!payload) return;
       setMetrics({
         train: payload.train || [],
         val: payload.val || [],
@@ -2283,7 +2348,7 @@ function App() {
     } catch (err) {
       /* ignore */
     }
-  }, [newRunPending, runSelectValue]);
+  }, [poll, newRunPending, runSelectValue]);
 
   const loadVisuals = useCallback(async () => {
     if (newRunPending || (runSelectValue && runSelectValue.startsWith('pending://'))) {
@@ -2291,13 +2356,14 @@ function App() {
       return;
     }
     try {
-      const payload = await fetchJson('/visuals');
+      const payload = await poll('/visuals');
+      if (!payload) return;
       const records = payload.records || [];
       setVisuals(records);
     } catch (err) {
       /* ignore */
     }
-  }, [newRunPending, runSelectValue]);
+  }, [poll, newRunPending, runSelectValue]);
 
   useEffect(() => {
     loadMetadata();
@@ -2341,19 +2407,31 @@ function App() {
 
   const handleRunChange = async (event) => {
     const value = event.target.value;
-    setRunSelectValue(value);
-    if (!value) return;
-    setSeedSource(null);
-    setTokenizerSeedSource(null);
-    setSelectedTokenizerPath('');
-    setPendingRun(null);
-    setNewRunPending(false);
+    if (!value || activeSelection.current) return;
+    activeSelection.current = true;
+    refreshes.current = {};
+    setSelecting(true);
+    setStatusMessage('Chargement du run…');
     try {
       const payload = await fetchJson('/select', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ run: value }),
       });
+      setRunSelectValue(payload.path);
+      setSeedSource(null);
+      setTokenizerSeedSource(null);
+      setSelectedTokenizerPath('');
+      setPendingRun(null);
+      setNewRunPending(false);
+      setMetrics({ train: [], val: [] });
+      setVisuals([]);
+      setSelectedVisualIndex(0);
+      setFollowLatest(true);
+      setMetadata((previous) => ({
+        ...previous, current_run_path: payload.path, current_run: payload.selected,
+        run: null, checkpoint_loaded: false, model: null, model_summary: null, checkpoint_path: null,
+      }));
       setStatusMessage(
         payload.message
           ? payload.message
@@ -2361,9 +2439,12 @@ function App() {
           ? 'Checkpoint non disponible, en attente...'
           : `Run sélectionné : ${payload.selected}`
       );
-      await Promise.all([loadMetadata(), loadMetrics(), loadVisuals()]);
+      // The runSelectValue change triggers fresh polls with the new state.
     } catch (err) {
-      setStatusMessage(`Erreur de sélection: ${err.message}`);
+      setStatusMessage('Erreur de sélection. ' + err.message);
+    } finally {
+      activeSelection.current = false;
+      setSelecting(false);
     }
   };
 
@@ -2380,7 +2461,7 @@ function App() {
     const payload = await fetchJson('/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
+      body: JSON.stringify({ ...body, run: currentRunPath }),
     });
     return payload;
   };
@@ -2397,15 +2478,17 @@ function App() {
   );
 
   const handleTrainingConfigValue = (key, value) => {
+    setSeedSource(MANUAL_LOCK);
     setTrainingConfig((prev) => ({ ...prev, [key]: value }));
   };
 
   const handleTokenizerConfigValue = (key, value) => {
+    setTokenizerSeedSource(MANUAL_LOCK);
     setTokenizerConfig((prev) => ({ ...prev, [key]: value }));
   };
 
   const startDataPreparation = async (task) => {
-    if (task.disabled) return;
+    if (task.disabled || pendingTasks.current.has(task.key)) return;
     const payload = { task: task.key };
     if (typeof task.buildPayload === 'function') {
       const extras = task.buildPayload();
@@ -2418,6 +2501,7 @@ function App() {
     } else if (task.params && typeof task.params === 'object') {
       Object.assign(payload, task.params);
     }
+    pendingTasks.current.add(task.key);
     try {
       await fetchJson('/data/prepare', {
         method: 'POST',
@@ -2428,6 +2512,8 @@ function App() {
       await loadMetadata();
     } catch (err) {
       setStatusMessage(`Erreur préparation données: ${err.message}`);
+    } finally {
+      pendingTasks.current.delete(task.key);
     }
   };
 
@@ -2515,8 +2601,8 @@ function App() {
       promptDefault,
     );
     if (input === null) return;
-    const parsed = Number.parseInt(input, 10);
-    if (!Number.isFinite(parsed) || parsed <= 0) {
+    const parsed = Number(input);
+    if (!Number.isSafeInteger(parsed) || parsed <= 0) {
       window.alert('Valeur invalide pour max_steps.');
       return;
     }
@@ -2542,6 +2628,20 @@ function App() {
   };
 
   const startTraining = async () => {
+    const runName = trainingConfig.run_name?.trim();
+    if (runName && runs.some((run) => run.run_name === runName)) {
+      setStatusMessage('Ce run existe déjà. Reprenez-le ou donnez un autre nom au nouveau run.');
+      return;
+    }
+    const invalidField = [...INT_FIELDS].find((key) => {
+      const value = Number(trainingConfig[key]);
+      return !Number.isSafeInteger(value) || value < (INT_FIELDS_ALLOW_ZERO.has(key) ? 0 : 1);
+    });
+    if (invalidField || Number(trainingConfig.embed_dim) % Number(trainingConfig.num_heads)) {
+      setStatusMessage(invalidField ? 'Paramètre entier invalide. ' + invalidField
+        : 'La dimension d’embedding doit être divisible par le nombre de têtes.');
+      return;
+    }
     const payload = {};
     Object.entries(trainingConfig).forEach(([key, value]) => {
       if (key === 'extra_data_dirs') {
@@ -2574,6 +2674,7 @@ function App() {
       }
       payload[key] = value;
     });
+    if (runName) payload.run_name = runName;
     if (payload.device === 'auto') {
       delete payload.device;
     }
@@ -2621,7 +2722,7 @@ function App() {
         <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'center' }}>
           <div>
             <label className="label" htmlFor="run-select">Run en cours</label>
-            <select id="run-select" value={runSelectValue || ''} onChange={handleRunChange}>
+            <select id="run-select" disabled={selecting} value={runSelectValue || ''} onChange={handleRunChange}>
               <option value="">Choisir un run</option>
               {runOptions.map((run) => (
                 <option key={run.path} value={run.path} disabled={run.status === 'pending'}>
@@ -2633,7 +2734,7 @@ function App() {
               ) : null}
             </select>
           </div>
-          <button type="button" onClick={handleNewRun} className="ghost-button">Nouveau run</button>
+          <button type="button" onClick={handleNewRun} disabled={selecting || !metadata || jobs.training?.status === 'running'} className="ghost-button">Nouveau run</button>
           <button type="button" onClick={refreshRuns}>Actualiser</button>
         </div>
       </header>
@@ -2645,6 +2746,7 @@ function App() {
           onStart={startDataPreparation}
         />
         <TokenizerPanel
+          disabled={metadata?.capabilities?.tokenizer === false}
           config={tokenizerConfig}
           job={jobs.tokenizer}
           onConfigChange={handleTokenizerConfigValue}
@@ -2664,7 +2766,11 @@ function App() {
           onConfigChange={handleTrainingConfigValue}
           onApplyPreset={applyPreset}
         />
+        {metadata?.capabilities?.training === false && (
+          <p>Installez PyTorch sur le serveur pour lancer ou reprendre un entraînement.</p>
+        )}
         <TrainingPanel
+          disabled={trainingDisabled}
           job={jobs.training}
           config={trainingConfig}
           onChange={handleTrainingConfigValue}
@@ -2690,7 +2796,12 @@ function App() {
         />
         <LogitPanel records={visualRecords.filter((item) => item.logits)} />
         <MetricsPanel metrics={metrics} />
-        <ChatPanel defaults={defaults} onSend={sendChat} />
+        <ChatPanel
+          key={currentRunPath || 'none'}
+          defaults={defaults}
+          disabled={selecting || !metadata?.checkpoint_loaded}
+          onSend={sendChat}
+        />
       </main>
     </>
   );

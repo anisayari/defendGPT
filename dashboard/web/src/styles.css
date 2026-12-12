@@ -846,3 +846,70 @@ button:hover {
   flex-direction: column;
   gap: 0.35rem;
 }
+
+/* Keep long paths and run names readable, including on narrow screens. */
+header, section {
+  overflow-wrap: anywhere;
+}
+
+header, header > div, .section-header {
+  flex-wrap: wrap;
+}
+
+header > div, header > div > div, section, .grid > div {
+  min-width: 0;
+  max-width: 100%;
+}
+
+input, select, textarea, button, .data-output__meta {
+  box-sizing: border-box;
+  max-width: 100%;
+}
+
+button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+  transform: none;
+  box-shadow: none;
+}
+
+@media (max-width: 740px) {
+  header > div:last-child, header > div:last-child > div {
+    width: 100%;
+  }
+
+  .data-table__header {
+    display: none;
+  }
+
+  .data-table__row {
+    grid-template-columns: minmax(0, 1fr);
+    padding-block: 0.5rem;
+  }
+
+  .data-table__row + .data-table__row {
+    border-top: 1px solid rgba(148, 163, 184, 0.45);
+  }
+
+  .data-table__row > .data-table__cell {
+    padding-block: 0.35rem;
+    border-bottom: none;
+  }
+
+  .data-table__cell--action button {
+    width: 100%;
+  }
+
+  .flow-diagram {
+    flex-direction: column;
+  }
+
+  .flow-arrow {
+    transform: rotate(90deg);
+  }
+
+  .flow-node {
+    width: 100%;
+    box-sizing: border-box;
+  }
+}
