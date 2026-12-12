@@ -44,7 +44,7 @@ Need to refresh data or re-train?
 
 ```bash
 # Préparer les sous-titres YouTube nettoyés
-python scripts/clean_vtt.py --source-dir data/youtube-subtitile --target-dir data_clean/youtube
+python scripts/clean_vtt.py --source-dir data/youtube-subtitle --target-dir data_clean/youtube
 
 # Entraîner le tokenizer BPE sur l'ensemble des données nettoyées
 python scripts/train_tokenizer.py --name wiki-bpe --input-dir data_clean --vocab-size 32000
@@ -98,7 +98,7 @@ trained_models/
 
 | Source       | Raw input                              | Clean output                             | Notes |
 |--------------|----------------------------------------|------------------------------------------|-------|
-| YouTube (legacy) | `data/youtube-subtitile/*.vtt`         | `data_clean/youtube/*.txt`               | `scripts/clean_vtt.py` strips timestamps, HTML and filler |
+| YouTube (legacy) | `data/youtube-subtitle/*.vtt`         | `data_clean/youtube/*.txt`               | `scripts/clean_vtt.py` strips timestamps, HTML and filler |
 | YouTube (chaînes) | `data/youtube_channels/<slug>/subtitles/*.vtt` | manifests par chaîne dans `data/youtube_channels/<slug>/manifest.json` | `scripts/download_youtube_subtitles.py` organise les sous-titres par créateur |
 | LinkedIn     | `data/Linkedin-data/` exports          | `data_clean/linkedin/comments.txt` etc.  | `scripts/prepare_linkedin.py` flattens the API dumps |
 | Instagram    | `data/Instagram/` export               | `data_clean/instagram/messages.txt` etc. | `scripts/prepare_instagram.py` keeps the speaker layout |
@@ -257,7 +257,7 @@ pip install -r requirements.txt   # includes tokenizers, Flask, requests…
 You can use the dashboard (preferred) or scripts manually:
 
 ```bash
-python scripts/clean_vtt.py --source-dir data/youtube-subtitile --target-dir data_clean/youtube
+python scripts/clean_vtt.py --source-dir data/youtube-subtitle --target-dir data_clean/youtube
 python scripts/prepare_linkedin.py --input data/Linkedin-data --output data_clean/linkedin
 python scripts/prepare_instagram.py --input data/Instagram --output data_clean/instagram
 python scripts/prepare_wikipedia.py --language fr --min-articles 10000   # one-off download
@@ -354,3 +354,9 @@ State polling keeps tokenizer & training progress up to date without manual refr
 - The dashboard pulls frequently; keep endpoints idempotent and streaming-friendly.
 
 Happy training! 🎯
+
+### Nettoyage WebVTT ciblé
+
+Passez `--source-dir` et `--target-dir` ensemble pour convertir uniquement les sous-titres du dossier indiqué. Les fichiers sources restent en place. Sans ces options, le traitement global synchronise les sous-titres des chaînes, puis copie les textes vers les données d’entraînement.
+
+Les identifiants de séquence, horodatages, commentaires et styles sont écartés. Les nombres prononcés sont conservés et les entités HTML sont décodées. Pour vérifier ce comportement sans télécharger de vidéo, lancez `python -m unittest discover -s tests -p test_clean_vtt.py`.

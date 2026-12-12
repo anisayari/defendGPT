@@ -2,15 +2,18 @@
 """Convert YouTube .vtt caption files to cleaned plain text."""
 from __future__ import annotations
 
+import argparse
+import html
 import json
 import re
 import shutil
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Iterator, Optional
 
-from tqdm import tqdm
+if TYPE_CHECKING:
+    from tqdm import tqdm
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA_ROOT = ROOT / "data"
@@ -26,8 +29,8 @@ SOURCE_DIR = RAW_SUBTITLE_DIR
 TARGET_DIR = PLAIN_SUBTITLE_DIR
 
 TAG_PATTERN = re.compile(r"<[^>]+>")
-TIMESTAMP_PATTERN = re.compile(r"\d{2}:\d{2}:\d{2}\.\d{3}\s*-->")
-SKIP_PREFIXES = ("WEBVTT", "Kind:", "Language:", "NOTE", "STYLE", "REGION")
+TIMESTAMP_PATTERN = re.compile(r"^(?:\d{2,}:)?\d{2}:\d{2}\.\d{3}\s*-->")
+SKIP_PREFIXES = ("WEBVTT", "Kind:", "Language:")
 NOISE_PREFIXES = ("align:", "position:", "line:", "size:", "vertical:")
 STAGE_DIRECTION_PATTERN = re.compile(r"^\[[^\]]+\]$")
 
@@ -35,7 +38,32 @@ STAGE_DIRECTION_PATTERN = re.compile(r"^\[[^\]]+\]$")
 def make_progress(total: int, *, desc: str, unit: str = "fichier", leave: bool = False) -> Optional[tqdm]:
     if total <= 0 or not sys.stderr.isatty():
         return None
+    try:
+        from tqdm import tqdm
+    except ImportError:
+        return None
     return tqdm(total=total, desc=desc, unit=unit, leave=leave)
+
+
+def spoken_lines(source: str) -> Iterator[str]:
+    """Read cue content, skipping metadata blocks and optional cue identifiers."""
+    content = source.lstrip("\ufeff")
+    if not content.startswith("WEBVTT") and not any(
+        TIMESTAMP_PATTERN.match(line.strip()) for line in content.splitlines()
+    ):
+        # Older plain exports may have a .vtt suffix but no timestamps.
+        yield from content.splitlines()
+        return
+    for block in re.split(r"\n[ \t]*\n+", content):
+        lines = block.strip().splitlines()
+        if not lines or lines[0].split(maxsplit=1)[0] in {"NOTE", "STYLE", "REGION"}:
+            continue
+        speaking = False
+        for line in lines:
+            if TIMESTAMP_PATTERN.match(line.strip()):
+                speaking = True
+            elif speaking:
+                yield line
 
 
 def clean_line(raw: str) -> str | None:
@@ -50,12 +78,10 @@ def clean_line(raw: str) -> str | None:
     if any(stripped.startswith(prefix) for prefix in NOISE_PREFIXES):
         return None
 
-    text = TAG_PATTERN.sub("", raw)
+    text = html.unescape(TAG_PATTERN.sub("", raw))
     text = text.replace("\u200b", "")
     text = text.strip()
     if not text:
-        return None
-    if text.isdigit():
         return None
     if STAGE_DIRECTION_PATTERN.match(text):
         return None
@@ -72,7 +98,7 @@ def convert_file(
     lines: list[str] = []
     previous: str | None = None
 
-    for raw in vtt_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+    for raw in spoken_lines(vtt_path.read_text(encoding="utf-8-sig", errors="replace")):
         cleaned = clean_line(raw)
         if cleaned is None:
             continue
@@ -84,7 +110,7 @@ def convert_file(
     target_dir.mkdir(parents=True, exist_ok=True)
     filename = f"{name_prefix}{vtt_path.stem}.txt"
     target_path = target_dir / filename
-    target_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    target_path.write_text("".join(line + "\n" for line in lines), encoding="utf-8")
     return target_path
 
 
@@ -105,7 +131,9 @@ def convert_directory(
             "converted_files": 0,
             "total_vtt": 0,
         }
-    vtt_files = sorted(source_dir.glob("*.vtt"))
+    vtt_files = sorted(
+        path for path in source_dir.iterdir() if path.is_file() and path.suffix.lower() == ".vtt"
+    )
     bar = make_progress(len(vtt_files), desc=f"Nettoyage {source_dir.name}")
     converted = 0
     for vtt_file in vtt_files:
@@ -229,8 +257,21 @@ def mirror_plain_to_clean(
     return {"source_dir": str(source_dir), "destination": str(destination), "copied": copied}
 
 
-def main() -> None:
-    started = datetime.utcnow()
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source-dir", type=Path, help="Dossier contenant les sous-titres VTT")
+    parser.add_argument("--target-dir", type=Path, help="Dossier des textes nettoyés")
+    args = parser.parse_args(argv)
+    if args.source_dir is not None or args.target_dir is not None:
+        if args.source_dir is None or args.target_dir is None:
+            parser.error("Indiquez --source-dir et --target-dir ensemble.")
+        if not args.source_dir.is_dir():
+            parser.error("Le dossier source est introuvable.")
+        summary = convert_directory(args.source_dir, args.target_dir)
+        print(f"Nettoyage terminé: {summary['converted_files']} fichiers convertis.")
+        return
+
+    started = datetime.now(timezone.utc)
     summaries = convert_all_sources()
     converted = summaries.get("total_converted", 0)
     print(f"Nettoyage terminé: {converted} fichiers convertis.")
@@ -240,7 +281,7 @@ def main() -> None:
             "task": "subtitles",
             "status": "completed",
             "started_at": started.isoformat(),
-            "ended_at": datetime.utcnow().isoformat(),
+            "ended_at": datetime.now(timezone.utc).isoformat(),
             "details": summaries,
         }
         history_path = HISTORY_DIR / "subtitles.json"
