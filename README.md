@@ -359,6 +359,6 @@ Happy training! 🎯
 
 Passez `--source-dir` et `--target-dir` ensemble pour convertir uniquement les sous-titres du dossier indiqué. Les fichiers sources restent en place. Sans ces options, le traitement global synchronise les sous-titres des chaînes, puis copie les textes vers les données d’entraînement.
 
-Si deux sous-titres comme `episode.vtt` et `episode.VTT` produiraient le même fichier `episode.txt`, le nettoyage s’arrête avant toute écriture ou synchronisation. Renommez l’un des deux fichiers puis relancez la commande.
+Le nettoyage et la synchronisation reconnaissent l’extension `.vtt` en majuscules comme en minuscules. Si deux sous-titres comme `episode.vtt` et `episode.VTT` ont la même destination `episode.txt`, le traitement s’arrête avant toute écriture ou tout déplacement. Renommez l’un des deux fichiers puis relancez la commande.
 
 Les identifiants de séquence, horodatages, commentaires et styles sont écartés. Les nombres prononcés sont conservés et les entités HTML sont décodées. Pour vérifier ce comportement sans télécharger de vidéo, lancez `python -m unittest discover -s tests -p test_clean_vtt.py`.

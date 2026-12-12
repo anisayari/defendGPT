@@ -86,14 +86,29 @@ NOTEBOOK
         self.assertFalse((self.target / "first.txt").exists())
 
     def test_sync_checks_existing_and_planned_names_before_moving(self):
+        pairs = (("last.vtt", "last.VTT"), ("last.VTT", "last.vtt"))
+        for index, (incoming, existing) in enumerate(pairs):
+            with self.subTest(incoming=incoming):
+                root = self.source / str(index)
+                channel = root / "news" / "subtitles"
+                channel.mkdir(parents=True)
+                for name in ("first.vtt", incoming):
+                    (channel / name).write_text(name, encoding="utf-8")
+                destination = root / "raw"
+                destination.mkdir()
+                (destination / f"news__{existing}").write_text("existing", encoding="utf-8")
+                with self.assertRaisesRegex(clean_vtt.TranscriptCollision, "news__last.txt"):
+                    clean_vtt.sync_channel_vtts(root, destination)
+                self.assertTrue((channel / "first.vtt").exists())
+                self.assertTrue((channel / incoming).exists())
+                self.assertFalse((destination / "news__first.vtt").exists())
+
+    def test_sync_accepts_mixed_case_files_and_skips_directories(self):
         channel = self.source / "news" / "subtitles"
         channel.mkdir(parents=True)
-        for name in ("first.vtt", "last.vtt"):
-            (channel / name).write_text(name, encoding="utf-8")
-        self.target.mkdir()
-        (self.target / "news__last.VTT").write_text("existing", encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "news__last.txt"):
-            clean_vtt.sync_channel_vtts(self.source, self.target)
-        self.assertTrue((channel / "first.vtt").exists())
-        self.assertTrue((channel / "last.vtt").exists())
-        self.assertFalse((self.target / "news__first.vtt").exists())
+        (channel / "folder.vtt").mkdir()
+        (channel / "episode.VtT").write_text("hello", encoding="utf-8")
+        summary = clean_vtt.sync_channel_vtts(self.source, self.target)
+        self.assertEqual(summary["moved_files"], 1)
+        self.assertTrue((channel / "folder.vtt").is_dir())
+        self.assertEqual((self.target / "news__episode.VtT").read_text(encoding="utf-8"), "hello")

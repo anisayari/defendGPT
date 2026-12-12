@@ -199,7 +199,7 @@ def sync_channel_vtts(
 
     tasks: list[tuple[str, Path]] = []
     for slug, subtitles_dir in _iter_channel_subtitle_dirs(fn_root):
-        for vtt_path in sorted(subtitles_dir.glob("*.vtt")):
+        for vtt_path in subtitle_files(subtitles_dir):
             tasks.append((slug, vtt_path))
 
     # The global pipeline moves channel files before it converts the raw directory.
