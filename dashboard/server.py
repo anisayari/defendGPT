@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
+import math
+import os
+import tempfile
 import json
 import threading
 import time
@@ -13,8 +17,14 @@ from typing import Any, Callable, Dict, List, Optional
 
 from flask import Flask, jsonify, request
 
-import torch
-import torch.nn.functional as F
+# Local corpus preparation and run inspection work independently of training.
+try:
+    import torch
+    import torch.nn.functional as F
+except ModuleNotFoundError as exc:
+    if exc.name != "torch":
+        raise
+    torch = None
 
 ROOT = Path(__file__).resolve().parent.parent
 RUNS_ROOT = ROOT / "trained_models" / "runs"
@@ -37,13 +47,31 @@ def to_iso(ts: Optional[float]) -> Optional[str]:
     return datetime.fromtimestamp(ts).isoformat()
 
 
+def _invalid_constant(value: str) -> None:
+    raise ValueError(f"Invalid JSON number: {value}")
+
+
 def load_json(path: Path) -> Optional[Dict[str, Any]]:
-    if not path.exists():
-        return None
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
+        payload = json.loads(path.read_bytes(), parse_constant=_invalid_constant)
+    except (OSError, ValueError):
         return None
+    return payload if isinstance(payload, dict) else None
+
+
+def read_records(path: Path):
+    # A writer may have stopped part-way through a UTF-8 character or record.
+    try:
+        with path.open("rb") as stream:
+            for line in stream:
+                try:
+                    record = json.loads(line, parse_constant=_invalid_constant)
+                except ValueError:
+                    continue
+                if isinstance(record, dict):
+                    yield record
+    except FileNotFoundError:
+        return
 
 
 def find_checkpoint_for_run(run_dir: Path) -> Optional[Path]:
@@ -52,15 +80,22 @@ def find_checkpoint_for_run(run_dir: Path) -> Optional[Path]:
     if meta:
         for key in ("run_checkpoint", "final_checkpoint"):
             value = meta.get(key)
-            if value:
-                candidates.append(Path(value))
+            if isinstance(value, str) and value:
+                path = Path(value)
+                # The shared latest checkpoint can belong to a different run.
+                if key == "final_checkpoint" and path.resolve() == DEFAULT_CHECKPOINT.resolve():
+                    continue
+                if not path.is_absolute():
+                    candidates.append(run_dir / path)
+                candidates.append(path)
     for candidate in candidates:
-        if candidate.exists():
+        if candidate.is_file():
             return candidate
     return None
 
 
-def collect_run_entries(root: Path = RUNS_ROOT) -> List[Dict[str, Any]]:
+def collect_run_entries(root: Optional[Path] = None) -> List[Dict[str, Any]]:
+    root = root or RUNS_ROOT
     if not root.exists():
         return []
     entries: List[Dict[str, Any]] = []
@@ -70,7 +105,7 @@ def collect_run_entries(root: Path = RUNS_ROOT) -> List[Dict[str, Any]]:
         meta = load_json(item / "metadata.json") or {}
         started_at = meta.get("started_at")
         timestamp: Optional[float] = None
-        if started_at:
+        if isinstance(started_at, str) and started_at:
             try:
                 timestamp = datetime.fromisoformat(started_at).timestamp()
             except ValueError:
@@ -107,10 +142,20 @@ def record_data_history(task: str, payload: Dict[str, Any]) -> None:
     else:
         body["completed_at"] = to_iso(time.time())
     path = DATA_HISTORY_DIR / f"{task}.json"
+    temp = None
     try:
-        path.write_text(json.dumps(body, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", delete=False) as handle:
+            temp = Path(handle.name)
+            json.dump(body, handle, indent=2, ensure_ascii=False)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        temp.replace(path)
     except OSError:
         pass
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
 
 
 def load_data_history() -> Dict[str, Any]:
@@ -118,12 +163,9 @@ def load_data_history() -> Dict[str, Any]:
     if not DATA_HISTORY_DIR.exists():
         return history
     for entry in DATA_HISTORY_DIR.glob("*.json"):
-        try:
-            payload = json.loads(entry.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        key = entry.stem
-        history[key] = payload
+        payload = load_json(entry)
+        if payload is not None:
+            history[entry.stem] = payload
     return history
 
 
@@ -138,7 +180,7 @@ def collect_tokenizer_entries(root: Optional[Path] = None) -> List[Dict[str, Any
         meta = load_json(item / "metadata.json") or {}
         trained_at = meta.get("trained_at")
         timestamp: Optional[float] = None
-        if trained_at:
+        if isinstance(trained_at, str) and trained_at:
             try:
                 timestamp = datetime.fromisoformat(trained_at).timestamp()
             except ValueError:
@@ -162,7 +204,7 @@ def collect_tokenizer_entries(root: Optional[Path] = None) -> List[Dict[str, Any
 
 add_root_to_syspath()
 
-from scripts.clean_vtt import SOURCE_DIR, TARGET_DIR, convert_file  # noqa: E402
+from scripts.clean_vtt import SOURCE_DIR, check_destinations, convert_file, subtitle_files  # noqa: E402
 from scripts.prepare_linkedin import prepare_linkedin  # noqa: E402
 from scripts.prepare_instagram import prepare_instagram  # noqa: E402
 from scripts.clean_wikipedia import (  # noqa: E402
@@ -171,35 +213,45 @@ from scripts.clean_wikipedia import (  # noqa: E402
 )
 from scripts.download_fineweb import FineWebConfig, download_fineweb_fr  # noqa: E402
 from scripts.download_oscar import OscarConfig, download_oscar  # noqa: E402
-DEFAULT_DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+DEFAULT_DEVICE = "cuda" if torch is not None and torch.cuda.is_available() else "cpu"
 
-from scripts.train_subtitles_transformer import (  # noqa: E402
-    Config,
-    SubtitleTrainer,
-    TinyTransformerLM,
-    auto_device,
-    config_from_dict,
-    MODEL_ARCH_PRESETS,
-    summarise_model,
-)
-from tokenizers import Tokenizer  # noqa: E402
+if torch is not None:
+    from scripts.train_subtitles_transformer import (
+        Config,
+        SubtitleTrainer,
+        TinyTransformerLM,
+        auto_device,
+        config_from_dict,
+        load_checkpoint,
+        MODEL_ARCH_PRESETS,
+        summarise_model,
+    )
+else:
+    MODEL_ARCH_PRESETS = {}
 
-from scripts.train_tokenizer import (  # noqa: E402
-    DEFAULT_INPUT_DIR as TOKENIZER_DEFAULT_INPUT,
-    DEFAULT_OUTPUT_DIR as TOKENIZER_DEFAULT_OUTPUT,
-    TokenizerConfig,
-    train_tokenizer,
-)
+try:
+    from tokenizers import Tokenizer
+    from scripts.train_tokenizer import (
+        DEFAULT_INPUT_DIR as TOKENIZER_DEFAULT_INPUT,
+        DEFAULT_OUTPUT_DIR as TOKENIZER_DEFAULT_OUTPUT,
+        TokenizerConfig,
+        train_tokenizer,
+    )
+except ModuleNotFoundError as exc:
+    if exc.name != "tokenizers":
+        raise
+    Tokenizer = None
+    TOKENIZER_DEFAULT_INPUT = DATA_CLEAN_ROOT
+    TOKENIZER_DEFAULT_OUTPUT = ROOT / "trained_models" / "tokenizers"
 
 
 class ModelRunner:
     def __init__(self, checkpoint: Path, device: str) -> None:
+        if torch is None:
+            raise RuntimeError("Installez PyTorch pour charger un modèle.")
         self.checkpoint_path = checkpoint
         self.device = auto_device(device)
-        try:
-            payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
-        except TypeError:
-            payload = torch.load(checkpoint, map_location="cpu")
+        payload = load_checkpoint(checkpoint)
         cfg_dict = payload.get("config", {})
         self.cfg = config_from_dict(cfg_dict, base=Config())
         self.model = TinyTransformerLM(self.cfg).to(self.device)
@@ -232,7 +284,7 @@ class ModelRunner:
             for _ in range(max_new_tokens):
                 window = tokens[:, -self.cfg.block_size :]
                 logits = self.model(window)
-                logits = logits[:, -1, :] / temperature
+                logits = logits[:, -1, :256] / temperature
                 if top_k > 0 and top_k < logits.size(-1):
                     values, _ = torch.topk(logits, top_k, dim=-1)
                     cutoff = values[:, -1].unsqueeze(-1)
@@ -262,6 +314,17 @@ class JobBase:
         self.ended_at: Optional[float] = None
         self.message: Optional[str] = None
         self.details: Dict[str, Any] = {}
+
+    def _launch(self, target: Callable[[], None]) -> None:
+        self._thread = threading.Thread(target=target, daemon=True)
+        try:
+            self._thread.start()
+        except RuntimeError as error:
+            with self._lock:
+                self.status = "failed"
+                self.message = str(error)
+                self.ended_at = time.time()
+            raise
 
     def is_running(self) -> bool:
         with self._lock:
@@ -300,11 +363,14 @@ class DataPreparationJob(JobBase):
 
         def _run_subtitles() -> None:
             source = Path(kwargs.get("source_dir") or SOURCE_DIR)
-            target = Path(kwargs.get("target_dir") or TARGET_DIR)
+            target = Path(kwargs.get("target_dir") or DATA_CLEAN_ROOT / "youtube")
             status = "completed"
             message: Optional[str] = None
             try:
-                vtt_files = sorted(source.glob("*.vtt"))
+                if not source.is_dir():
+                    raise ValueError("Le dossier de sous-titres est introuvable.")
+                vtt_files = subtitle_files(source)
+                check_destinations(vtt_files)
                 total = len(vtt_files)
                 with self._lock:
                     self.details.update(
@@ -312,10 +378,11 @@ class DataPreparationJob(JobBase):
                             "source_dir": str(source),
                             "target_dir": str(target),
                             "total": total,
+                            "total_files": total,
                         }
                     )
                 if total == 0:
-                    return
+                    raise ValueError("Aucun fichier VTT trouvé dans le dossier.")
                 for idx, vtt_path in enumerate(vtt_files, 1):
                     output_path = convert_file(vtt_path, target_dir=target)
                     with self._lock:
@@ -564,8 +631,7 @@ class DataPreparationJob(JobBase):
                 self.message = f"Unknown data preparation task: {self.task}"
             raise RuntimeError(self.message)
 
-        self._thread = threading.Thread(target=task_runner, daemon=True)
-        self._thread.start()
+        self._launch(task_runner)
 
     def _record_history(self) -> None:
         snapshot = self.snapshot()
@@ -576,6 +642,7 @@ class DataPreparationJob(JobBase):
             {
                 "task": self.task,
                 "status": snapshot.get("status"),
+                "message": snapshot.get("message"),
                 "started_at": snapshot.get("started_at"),
                 "ended_at": snapshot.get("ended_at"),
                 "details": snapshot.get("details"),
@@ -593,11 +660,12 @@ class DataPreparationManager:
             job = self._jobs.get(task)
             if job is None or not job.is_running():
                 job = DataPreparationJob(task)
-                self._jobs[task] = job
             else:
                 raise RuntimeError(f"Data preparation '{task}' déjà en cours")
-        job.start(**kwargs)
-        return job
+            # Mark the task running before another request can claim the slot.
+            job.start(**kwargs)
+            self._jobs[task] = job
+            return job
 
     def snapshot(self) -> Dict[str, Any]:
         with self._lock:
@@ -684,11 +752,10 @@ def compute_data_catalog() -> Dict[str, Any]:
         total_docs = 0
         entries: list[dict[str, Any]] = []
         for meta_path in meta_files:
-            try:
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+            meta = load_json(meta_path)
+            if meta is None:
                 continue
-            total_docs += int(meta.get("kept_docs", 0) or 0)
+            total_docs += _as_int(meta.get("kept_docs"), 0)
             entries.append(
                 {
                     "config": meta.get("config_name"),
@@ -713,11 +780,10 @@ def compute_data_catalog() -> Dict[str, Any]:
         total_docs = 0
         entries: list[dict[str, Any]] = []
         for meta_path in meta_files:
-            try:
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+            meta = load_json(meta_path)
+            if meta is None:
                 continue
-            kept = int(meta.get("kept_docs", 0) or 0)
+            kept = _as_int(meta.get("kept_docs"), 0)
             total_docs += kept
             entries.append(
                 {
@@ -809,8 +875,7 @@ class TrainingJob(JobBase):
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
-        self._thread = threading.Thread(target=_run, daemon=True)
-        self._thread.start()
+        self._launch(_run)
 
     def stop(self) -> bool:
         with self._lock:
@@ -865,14 +930,13 @@ class TokenizerJob(JobBase):
                     if message:
                         self.message = message
 
-        self._thread = threading.Thread(target=_run, daemon=True)
-        self._thread.start()
+        self._launch(_run)
 
 
 def _as_int(value: Any, default: Optional[int] = None) -> Optional[int]:
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -935,8 +999,8 @@ def _normalise_device(value: Optional[str]) -> str:
     else:
         target = str(value).strip().lower()
     if target in {"", "auto"}:
-        return "cuda" if torch.cuda.is_available() else "cpu"
-    if target.startswith("cuda") and not torch.cuda.is_available():
+        return DEFAULT_DEVICE
+    if target.startswith("cuda") and DEFAULT_DEVICE != "cuda":
         return "cpu"
     return str(value)
 
@@ -967,9 +1031,18 @@ def create_app(config: ServerConfig) -> Flask:
             "top_k": config.top_k,
             "device": default_device,
         },
+        "selection_version": 0,
         "latest_run_dir": None,
         "latest_run_name": None,
     }
+
+    def select_locked(run_dir: Optional[Path]) -> int:
+        # Never pair the previous model with new metadata, even on load failure.
+        app_state["selection_version"] += 1
+        app_state["selected_run_dir"] = run_dir
+        app_state["runner"] = None
+        app_state["runner_checkpoint"] = None
+        return app_state["selection_version"]
 
     def progress_handler(update: Dict[str, Any]) -> None:
         run_dir = update.get("run_dir")
@@ -981,13 +1054,16 @@ def create_app(config: ServerConfig) -> Flask:
             app_state["latest_run_dir"] = target_dir
             app_state["latest_run_name"] = target_dir.name
             if event in {"run_created", "run_resumed"} or app_state.get("selected_run_dir") is None:
-                app_state["selected_run_dir"] = target_dir
+                select_locked(target_dir)
+            if app_state["selected_run_dir"] != target_dir:
+                return
+            version = app_state["selection_version"]
             default_device_snapshot = app_state["defaults"].get("device", config.device)
         if event == "finished":
             checkpoint = find_checkpoint_for_run(target_dir)
             if checkpoint is not None:
                 try:
-                    load_runner(checkpoint, default_device_snapshot)
+                    load_runner(checkpoint, default_device_snapshot, version)
                 except Exception:
                     pass
 
@@ -995,9 +1071,11 @@ def create_app(config: ServerConfig) -> Flask:
     training_job = TrainingJob(progress_handler=progress_handler)
     tokenizer_job = TokenizerJob()
 
-    def load_runner(checkpoint_path: Path, device: str) -> ModelRunner:
+    def load_runner(checkpoint_path: Path, device: str, version: int) -> Optional[ModelRunner]:
         runner = ModelRunner(checkpoint_path, _normalise_device(device))
         with state_lock:
+            if app_state["selection_version"] != version:
+                return None
             app_state["runner"] = runner
             app_state["runner_checkpoint"] = str(checkpoint_path)
             app_state["defaults"]["device"] = str(runner.device)
@@ -1005,13 +1083,9 @@ def create_app(config: ServerConfig) -> Flask:
 
     if config.checkpoint and config.checkpoint.exists():
         try:
-            load_runner(config.checkpoint, config.device)
+            load_runner(config.checkpoint, config.device, 0)
         except Exception:
             pass
-
-    def current_runner() -> Optional[ModelRunner]:
-        with state_lock:
-            return app_state.get("runner")
 
     def selected_run_dir() -> Optional[Path]:
         with state_lock:
@@ -1024,16 +1098,29 @@ def create_app(config: ServerConfig) -> Flask:
         with state_lock:
             return dict(app_state["defaults"])
 
+    @app.before_request
+    def validate_request() -> Any:
+        if request.method != "POST" or request.path == "/train/stop":
+            return None
+        if not isinstance(request.get_json(silent=True), dict):
+            return jsonify({"error": "Un objet JSON est requis."}), 400
+        if request.path in {"/train", "/train/resume"} and torch is None:
+            return jsonify({"error": "Installez PyTorch pour entraîner un modèle."}), 503
+        if request.path in {"/tokenizer/train", "/tokenizer/test"} and Tokenizer is None:
+            return jsonify({"error": "Installez tokenizers pour cette opération."}), 503
+        return None
+
     @app.get("/metadata")
     def get_metadata() -> Any:
-        run_dir = selected_run_dir()
+        with state_lock:
+            run_dir = app_state["selected_run_dir"]
+            runner = app_state["runner"]
         run_meta = load_json(run_dir / "metadata.json") if run_dir else None
         checkpoint_path = None
         if run_dir is not None:
             checkpoint = find_checkpoint_for_run(run_dir)
             checkpoint_path = str(checkpoint) if checkpoint is not None else None
 
-        runner = current_runner()
         model_meta = None
         if runner is not None:
             summary_cfg = runner.summary.get("config", {}) if isinstance(runner.summary, dict) else {}
@@ -1080,6 +1167,7 @@ def create_app(config: ServerConfig) -> Flask:
             "latest_run_name": latest_run_name,
             "data_catalog": compute_data_catalog(),
             "data_history": load_data_history(),
+            "capabilities": {"training": torch is not None, "tokenizer": Tokenizer is not None},
             "training_presets": MODEL_ARCH_PRESETS,
             "tokenizers": collect_tokenizer_entries(),
             "tokenizer_defaults": {
@@ -1101,20 +1189,11 @@ def create_app(config: ServerConfig) -> Flask:
         metrics_path = run_dir / "metrics.jsonl"
         train: List[Dict[str, Any]] = []
         val: List[Dict[str, Any]] = []
-        if metrics_path.exists():
-            with metrics_path.open("r", encoding="utf-8") as fh:
-                for line in fh:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        record = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if record.get("split") == "train":
-                        train.append(record)
-                    elif record.get("split") == "val":
-                        val.append(record)
+        for record in read_records(metrics_path):
+            if record.get("split") == "train":
+                train.append(record)
+            elif record.get("split") == "val":
+                val.append(record)
         return jsonify({"train": train, "val": val})
 
     @app.get("/visuals")
@@ -1122,20 +1201,8 @@ def create_app(config: ServerConfig) -> Flask:
         run_dir = selected_run_dir()
         if run_dir is None:
             return jsonify({"records": []})
-        visuals_path = run_dir / "visuals.jsonl"
-        records: List[Dict[str, Any]] = []
-        if visuals_path.exists():
-            with visuals_path.open("r", encoding="utf-8") as fh:
-                for line in fh:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        payload = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    records.append(payload)
-        return jsonify({"records": records[-60:]})
+        records = deque(read_records(run_dir / "visuals.jsonl"), maxlen=60)
+        return jsonify({"records": list(records)})
 
     @app.get("/runs")
     def list_runs() -> Any:
@@ -1145,7 +1212,7 @@ def create_app(config: ServerConfig) -> Flask:
     def select_run() -> Any:
         data = request.get_json(silent=True) or {}
         requested = data.get("run")
-        if not requested:
+        if not isinstance(requested, str) or not requested.strip():
             return jsonify({"error": "Field 'run' is required"}), 400
         run_path = Path(requested)
         if not run_path.is_absolute():
@@ -1153,19 +1220,22 @@ def create_app(config: ServerConfig) -> Flask:
         if not run_path.exists() or not run_path.is_dir():
             return jsonify({"error": f"Run directory not found: {requested}"}), 404
 
+        with state_lock:
+            version = select_locked(run_path)
+            device = data.get("device", app_state["defaults"].get("device", config.device))
         checkpoint = find_checkpoint_for_run(run_path)
         runner = None
-        device = data.get("device", app_state["defaults"].get("device", config.device))
         message = None
         if checkpoint is not None:
             try:
-                runner = load_runner(checkpoint, device)
+                runner = load_runner(checkpoint, device, version)
             except Exception as exc:  # noqa: BLE001
                 message = f"Impossible de charger le checkpoint: {exc}"
         else:
             message = "Aucun checkpoint disponible pour ce run."
         with state_lock:
-            app_state["selected_run_dir"] = run_path
+            if app_state["selection_version"] != version:
+                return jsonify({"error": "Une autre sélection a remplacé ce run."}), 409
         meta = load_json(run_path / "metadata.json") or {}
         summary = runner.summary if runner is not None else meta.get("model_summary")
         payload = {
@@ -1181,16 +1251,27 @@ def create_app(config: ServerConfig) -> Flask:
 
     @app.post("/chat")
     def chat() -> Any:
-        runner = current_runner()
+        data = request.get_json()
+        with state_lock:
+            runner = app_state["runner"]
+            selected = app_state["selected_run_dir"]
+            defaults = dict(app_state["defaults"])
         if runner is None:
-            return jsonify({"error": "Model not loaded"}), 503
-        data = request.get_json(silent=True) or {}
-        raw_prompt = str(data.get("prompt", ""))
-        context = str(data.get("context", ""))
-        defaults = current_defaults()
-        max_new_tokens = int(data.get("max_new_tokens", defaults.get("max_new_tokens", 120)))
-        temperature = float(data.get("temperature", defaults.get("temperature", 0.8)))
-        top_k = int(data.get("top_k", defaults.get("top_k", 50)))
+            return jsonify({"error": "Aucun modèle chargé pour ce run."}), 503
+        if data.get("run") and data["run"] != str(selected):
+            return jsonify({"error": "Le run actif a changé. Actualisez le tableau de bord."}), 409
+        raw_prompt = data.get("prompt", "")
+        context = data.get("context", "")
+        if not isinstance(raw_prompt, str) or not isinstance(context, str):
+            return jsonify({"error": "Le message et le contexte doivent être du texte."}), 400
+        try:
+            max_new_tokens = int(str(data.get("max_new_tokens", defaults["max_new_tokens"])))
+            temperature = float(str(data.get("temperature", defaults["temperature"])))
+            top_k = int(str(data.get("top_k", defaults["top_k"])))
+            if max_new_tokens <= 0 or top_k < 0 or not math.isfinite(temperature) or temperature <= 0:
+                raise ValueError
+        except (ValueError, OverflowError):
+            return jsonify({"error": "Vérifiez le nombre de tokens, la température et le top-k."}), 400
 
         user_message = raw_prompt.strip()
         if not user_message:
@@ -1218,6 +1299,12 @@ def create_app(config: ServerConfig) -> Flask:
     def trigger_data_prep() -> Any:
         data = request.get_json(silent=True) or {}
         task = str(data.get("task", "subtitles")).strip().lower()
+        if task not in {"subtitles", "linkedin", "instagram", "wikipedia", "fineweb", "oscar"}:
+            return jsonify({"error": "Tâche inconnue."}), 400
+        if task == "subtitles" and any(
+            key in data and not isinstance(data[key], str) for key in ("source_dir", "target_dir")
+        ):
+            return jsonify({"error": "Dossier de sous-titres invalide."}), 400
         params = {key: value for key, value in data.items() if key != "task"}
         try:
             job = data_manager.start(task, **params)
@@ -1235,7 +1322,19 @@ def create_app(config: ServerConfig) -> Flask:
         config_payload = data.get("config")
         if config_payload is None:
             config_payload = dict(data)
+        if not isinstance(config_payload, dict):
+            return jsonify({"error": "Configuration d’entraînement invalide."}), 400
         config_payload = dict(config_payload)
+        run_name = config_payload.get("run_name")
+        if run_name is not None and not isinstance(run_name, str):
+            return jsonify({"error": "Nom de run invalide."}), 400
+        if run_name and config_payload.get("log_dir", True):
+            try:
+                directory = Path(config_payload.get("log_dir") or RUNS_ROOT) / run_name
+            except TypeError:
+                return jsonify({"error": "Répertoire de run invalide."}), 400
+            if directory.exists() and not config_payload.get("resume_run_dir"):
+                return jsonify({"error": "Ce run existe déjà. Reprenez-le ou choisissez un autre nom."}), 409
         fallback_device = current_defaults().get("device", default_device)
         config_payload.setdefault("device", fallback_device)
         config_payload["device"] = _normalise_device(config_payload.get("device"))
@@ -1253,7 +1352,7 @@ def create_app(config: ServerConfig) -> Flask:
     def resume_training() -> Any:
         data = request.get_json(silent=True) or {}
         requested_run = data.get("run")
-        if not requested_run:
+        if not isinstance(requested_run, str) or not requested_run.strip():
             return jsonify({"error": "Champ 'run' requis"}), 400
         run_dir = Path(requested_run)
         if not run_dir.is_absolute():
@@ -1262,13 +1361,15 @@ def create_app(config: ServerConfig) -> Flask:
             return jsonify({"error": f"Run introuvable: {requested_run}"}), 404
 
         checkpoint_raw = data.get("checkpoint")
+        if checkpoint_raw is not None and not isinstance(checkpoint_raw, str):
+            return jsonify({"error": "Chemin de checkpoint invalide."}), 400
         if checkpoint_raw:
             checkpoint_path = Path(checkpoint_raw)
             if not checkpoint_path.is_absolute():
                 checkpoint_path = run_dir / checkpoint_raw
         else:
             checkpoint_path = find_checkpoint_for_run(run_dir)
-        if checkpoint_path is None or not checkpoint_path.exists():
+        if checkpoint_path is None or not checkpoint_path.is_file():
             return jsonify({"error": "Aucun checkpoint disponible pour ce run."}), 404
 
         metadata = load_json(run_dir / "metadata.json") or {}
@@ -1280,18 +1381,19 @@ def create_app(config: ServerConfig) -> Flask:
         max_steps_raw = data.get("max_steps")
         if max_steps_raw is not None:
             try:
-                config_payload["max_steps"] = int(max_steps_raw)
+                config_payload["max_steps"] = int(str(max_steps_raw))
             except (TypeError, ValueError):
                 return jsonify({"error": "max_steps doit être un entier"}), 400
 
         try:
-            checkpoint_data = torch.load(checkpoint_path, map_location="cpu")
+            checkpoint_data = load_checkpoint(checkpoint_path)
+            resume_step = int(checkpoint_data.get("step", 0))
         except Exception as exc:  # noqa: BLE001
             return jsonify({"error": f"Lecture du checkpoint impossible: {exc}"}), 500
-        resume_step = int(checkpoint_data.get("step", 0)) if isinstance(checkpoint_data, dict) else 0
+        del checkpoint_data
 
-        target_steps = config_payload.get("max_steps")
-        if isinstance(target_steps, int) and target_steps <= resume_step:
+        target_steps = _as_int(config_payload.get("max_steps"))
+        if target_steps is None or target_steps <= resume_step:
             return jsonify({
                 "error": f"max_steps ({target_steps}) doit être supérieur à l'étape actuelle ({resume_step})."
             }), 400
@@ -1346,12 +1448,14 @@ def create_app(config: ServerConfig) -> Flask:
     def tokenizer_test() -> Any:
         data = request.get_json(silent=True) or {}
         text = data.get("text")
-        if text is None or not str(text).strip():
+        if not isinstance(text, str) or not text.strip():
             return jsonify({"error": "Champ 'text' requis"}), 400
 
         tokenizer_path = data.get("tokenizer_path")
+        if tokenizer_path is not None and not isinstance(tokenizer_path, str):
+            return jsonify({"error": "Chemin de tokenizer invalide."}), 400
         resolved = _resolve_tokenizer_path(tokenizer_path)
-        if resolved is None:
+        if resolved is None and not tokenizer_path:
             entries = collect_tokenizer_entries()
             if not entries:
                 return jsonify({"error": "Aucun tokenizer disponible"}), 404
@@ -1452,7 +1556,7 @@ def parse_args() -> ServerConfig:
         candidate = find_checkpoint_for_run(run_dir)
         if candidate is not None:
             checkpoint = candidate
-    if checkpoint is None and DEFAULT_CHECKPOINT.exists():
+    if checkpoint is None and run_dir is None and DEFAULT_CHECKPOINT.is_file():
         checkpoint = DEFAULT_CHECKPOINT
 
     return ServerConfig(

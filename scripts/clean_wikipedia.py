@@ -108,7 +108,7 @@ def _looks_like_formula(line: str) -> bool:
         return True
     if dense_symbols > letters:
         return True
-    if "\frac" in line or "\sum" in line or "\int" in line:
+    if r"\frac" in line or r"\sum" in line or r"\int" in line:
         return True
     return False
 

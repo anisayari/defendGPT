@@ -7,6 +7,8 @@ import json
 import math
 import os
 import random
+import tempfile
+from contextlib import contextmanager, nullcontext
 import time
 import threading
 from dataclasses import dataclass, field
@@ -101,6 +103,40 @@ def config_to_dict(cfg: Config) -> dict[str, object]:
         else:
             data[key] = value
     return data
+
+
+@contextmanager
+def atomic_output(path: Path, *, binary: bool = False):
+    """Leave the previous checkpoint or metadata intact on interrupted writes."""
+    with tempfile.NamedTemporaryFile(
+        mode="wb" if binary else "w", encoding=None if binary else "utf-8",
+        dir=path.parent, suffix=".tmp", delete=False,
+    ) as handle:
+        temp = Path(handle.name)
+        try:
+            yield handle
+            handle.flush()
+            os.fsync(handle.fileno())
+            handle.close()
+            temp.replace(path)
+        finally:
+            handle.close()
+            temp.unlink(missing_ok=True)
+
+
+def save_checkpoint(path: Path, payload: dict[str, Any]) -> None:
+    with atomic_output(path, binary=True) as handle:
+        torch.save(payload, handle)
+
+
+def load_checkpoint(path: Path, map_location="cpu") -> dict[str, Any]:
+    # Earlier local checkpoints stored pathlib objects in the config.
+    allow = getattr(torch.serialization, "safe_globals", None)
+    with allow([type(Path())]) if allow is not None else nullcontext():
+        payload = torch.load(path, map_location=map_location, weights_only=True)
+    if not isinstance(payload, dict) or "model_state" not in payload:
+        raise ValueError("Checkpoint does not contain model_state")
+    return payload
 
 
 def apply_arch_preset(cfg: Config, preset_name: str) -> None:
@@ -305,7 +341,8 @@ def _pca_projection(
     if embeddings.ndim != 2:
         raise ValueError("embeddings tensor must be 2D")
     centered = embeddings.detach().to(torch.float32)
-    centered -= centered.mean(dim=0, keepdim=True)
+    # detach() can share the model's CPU storage. Logging must not train the model.
+    centered = centered - centered.mean(dim=0, keepdim=True)
     samples, dims = centered.shape
     comps = min(n_components, dims, samples)
     if comps == 0:
@@ -498,7 +535,7 @@ class PositionalEncoding(nn.Module):
         )
         encoding = torch.zeros(max_seq_len, embed_dim, dtype=torch.float32)
         encoding[:, 0::2] = torch.sin(position * div_term)
-        encoding[:, 1::2] = torch.cos(position * div_term)
+        encoding[:, 1::2] = torch.cos(position * div_term[: embed_dim // 2])
         return encoding.unsqueeze(0)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -511,6 +548,10 @@ class TinyTransformerLM(nn.Module):
         super().__init__()
         self.cfg = cfg
         vocab_size = cfg.vocab_size
+        if vocab_size < 256:
+            raise ValueError("A byte-level model requires at least 256 vocabulary entries")
+        if cfg.num_heads < 1 or cfg.embed_dim < 1 or cfg.embed_dim % cfg.num_heads:
+            raise ValueError("embed_dim must be divisible by a positive num_heads")
         self.tok_embed = nn.Embedding(vocab_size, cfg.embed_dim)
         self.pos_encoding = PositionalEncoding(cfg.embed_dim, cfg.block_size)
         encoder_layer = nn.TransformerEncoderLayer(
@@ -612,11 +653,16 @@ class SubtitleDataModule:
             return
         corpus = SubtitleCorpus(self.cfg.data_dir, extra_dirs=self.cfg.extra_data_dirs)
         data_tensor = corpus.to_tensor()
+        # Reserve a disjoint window on each side, even for small corpora.
+        minimum = self.cfg.block_size + 1
+        if not 0 < self.cfg.train_split < 1:
+            raise ValueError("train_split must be between 0 and 1")
+        if len(data_tensor) < minimum * 2:
+            raise ValueError(f"Need at least {minimum * 2} bytes for separate training and validation windows")
         split_idx = int(len(data_tensor) * self.cfg.train_split)
+        split_idx = min(max(minimum, split_idx), len(data_tensor) - minimum)
         train_tensor = data_tensor[:split_idx]
         val_tensor = data_tensor[split_idx:]
-        if len(val_tensor) <= self.cfg.block_size:
-            val_tensor = train_tensor[-(self.cfg.block_size + len(val_tensor) + 1) :]
 
         train_ds = ByteDataset(train_tensor, self.cfg.block_size, self._min_seq_len)
         val_ds = ByteDataset(val_tensor, self.cfg.block_size, self._min_seq_len)
@@ -625,14 +671,14 @@ class SubtitleDataModule:
             train_ds,
             batch_size=self.cfg.batch_size,
             shuffle=True,
-            drop_last=True,
+            drop_last=False,
             collate_fn=self._collate_batch,
         )
         self._val_loader = DataLoader(
             val_ds,
             batch_size=self.cfg.batch_size,
             shuffle=False,
-            drop_last=True,
+            drop_last=False,
             collate_fn=self._collate_batch,
         )
 
@@ -664,6 +710,9 @@ def summarise_model(model: TinyTransformerLM) -> dict[str, object]:
         ln_total += proj_total
         ln_trainable += proj_trainable
     head_total, head_trainable = _param_counts(model.head)
+    if model.head.weight is model.tok_embed.weight:
+        # The shared tensor is already counted under Embedding.
+        head_total = head_trainable = 0
     if model.head_pre is not None:
         head_pre_total, head_pre_trainable = _param_counts(model.head_pre)
         head_total += head_pre_total
@@ -740,6 +789,10 @@ class SubtitleTrainer:
         self.device = auto_device(cfg.device)
         print(f"Using device: {self.device}")
 
+        if min(cfg.max_steps, cfg.batch_size, cfg.block_size, cfg.eval_interval, cfg.eval_batches) < 1:
+            raise ValueError("Steps, batch size, context and evaluation counts must be positive")
+        if cfg.resume_run_dir is not None and not Path(cfg.resume_run_dir).is_dir():
+            raise FileNotFoundError(f"Run directory not found: {cfg.resume_run_dir}")
         if self.cfg.resume_run_dir is not None and not self.cfg.run_name:
             self.cfg.run_name = Path(self.cfg.resume_run_dir).name
         if self.cfg.resume_run_dir is not None and self.cfg.log_dir is None:
@@ -776,14 +829,12 @@ class SubtitleTrainer:
         if self.cfg.resume_checkpoint is not None:
             self.resume_checkpoint_path = Path(self.cfg.resume_checkpoint)
         elif self.cfg.resume_run_dir is not None:
-            candidate = Path(self.cfg.resume_run_dir) / "checkpoint.pt"
-            if candidate.exists():
-                self.resume_checkpoint_path = candidate
+            self.resume_checkpoint_path = Path(self.cfg.resume_run_dir) / "checkpoint.pt"
 
         self.start_step = 0
         if self.resume_checkpoint_path is not None and self.resume_checkpoint_path.exists():
             print(f"[resume] Loading checkpoint from {self.resume_checkpoint_path}")
-            checkpoint = torch.load(self.resume_checkpoint_path, map_location=self.device)
+            checkpoint = load_checkpoint(self.resume_checkpoint_path, map_location=self.device)
             model_state = checkpoint.get("model_state")
             if model_state is None:
                 raise ValueError("Checkpoint does not contain model_state")
@@ -797,8 +848,7 @@ class SubtitleTrainer:
             self.start_step = int(checkpoint.get("step", 0))
             print(f"[resume] Reprise à partir de l'étape {self.start_step}")
         elif self.resume_checkpoint_path is not None:
-            print(f"[warn] Checkpoint introuvable: {self.resume_checkpoint_path}")
-            self.resume_checkpoint_path = None
+            raise FileNotFoundError(f"Checkpoint introuvable: {self.resume_checkpoint_path}")
 
         self.metadata: dict[str, object] = {}
         self.metadata_path: Optional[Path] = None
@@ -855,7 +905,7 @@ class SubtitleTrainer:
                 }
             )
             self.metadata = existing
-            with open(self.metadata_path, "w", encoding="utf-8") as meta_file:
+            with atomic_output(self.metadata_path) as meta_file:
                 json.dump(self.metadata, meta_file, indent=2)
             print(f"Resuming logging in {self.run_dir}")
             self.metrics_logger = MetricsLogger(run_dir)
@@ -879,22 +929,12 @@ class SubtitleTrainer:
         run_name = self.cfg.run_name or datetime.now().strftime("run-%Y%m%d-%H%M%S")
         self.cfg.run_name = run_name
         self.run_dir = log_root / run_name
-        self.run_dir.mkdir(parents=True, exist_ok=True)
+        # Existing runs are only ever extended via explicit resume.
+        try:
+            self.run_dir.mkdir(parents=True, exist_ok=False)
+        except FileExistsError as exc:
+            raise FileExistsError(f"Run déjà existant, utilisez la reprise : {self.run_dir}") from exc
         self.run_checkpoint_path = self.run_dir / "checkpoint.pt"
-
-        stale_files = [
-            self.run_dir / "metrics.jsonl",
-            self.run_dir / "latest.json",
-            self.run_dir / "visuals.jsonl",
-            self.run_dir / "visuals_latest.json",
-            self.run_dir / "samples.txt",
-            self.run_checkpoint_path,
-        ]
-        for path in stale_files:
-            try:
-                path.unlink()
-            except FileNotFoundError:
-                pass
 
         self.metadata = {
             "run_name": run_name,
@@ -908,7 +948,7 @@ class SubtitleTrainer:
             "model_summary": self.model_summary,
         }
         self.metadata_path = self.run_dir / "metadata.json"
-        with open(self.metadata_path, "w", encoding="utf-8") as meta_file:
+        with atomic_output(self.metadata_path) as meta_file:
             json.dump(self.metadata, meta_file, indent=2)
         print(f"Logging metrics to {self.run_dir}")
         self.metrics_logger = MetricsLogger(self.run_dir)
@@ -933,8 +973,9 @@ class SubtitleTrainer:
                 padding_mask = padding_mask.to(self.device)
                 logits = self.model(src, padding_mask=padding_mask)
                 loss = self.criterion(logits.view(-1, logits.size(-1)), tgt.view(-1))
-                total_loss += loss.item()
-                seen += 1
+                valid = int((tgt != self.criterion.ignore_index).sum().item())
+                total_loss += loss.item() * valid
+                seen += valid
                 if batch_idx + 1 >= self.cfg.eval_batches:
                     break
         self.model.train()
@@ -953,7 +994,7 @@ class SubtitleTrainer:
             for _ in range(max(self.cfg.sample_max_new_tokens, 0)):
                 window = tokens[:, -self.cfg.block_size :]
                 logits = self.model(window)
-                logits = logits[:, -1, :] / max(self.cfg.sample_temperature, 1e-5)
+                logits = logits[:, -1, :256] / max(self.cfg.sample_temperature, 1e-5)
                 if 0 < self.cfg.sample_top_k < logits.size(-1):
                     values, _ = torch.topk(logits, self.cfg.sample_top_k, dim=-1)
                     cutoff = values[:, -1].unsqueeze(-1)
@@ -966,7 +1007,6 @@ class SubtitleTrainer:
                 generated.append(int(next_token.item()))
         if was_training:
             self.model.train()
-        new_text = bytes(generated).decode("utf-8", errors="ignore")
         full_text = (input_bytes + bytes(generated)).decode("utf-8", errors="ignore")
         return full_text
 
@@ -977,24 +1017,24 @@ class SubtitleTrainer:
             "status": self.status,
             "ended_at": datetime.now().isoformat(),
             "completed_steps": completed_steps,
-            "final_checkpoint": str(self.save_path) if self.status == "completed" else None,
+            "final_checkpoint": str(self.save_path) if self.status in {"completed", "stopped"} else None,
             "run_checkpoint": str(self.run_checkpoint_path)
-            if (self.run_checkpoint_path and self.status == "completed")
+            if (self.run_checkpoint_path and self.run_checkpoint_path.is_file())
             else None,
             "visuals_file": str(self.visual_logger.path)
             if (self.visual_logger and self.visual_logger.path is not None)
             else None,
         }
         self.metadata.update(payload)
-        with open(self.metadata_path, "w", encoding="utf-8") as meta_file:
+        with atomic_output(self.metadata_path) as meta_file:
             json.dump(self.metadata, meta_file, indent=2)
 
     def run(self) -> None:
-        self._prepare_logging()
-        assert self.metrics_logger is not None
-
+        # Validate data before creating a run or marking an old one active.
         train_loader = self.data_module.train_loader
         val_loader = self.data_module.val_loader
+        self._prepare_logging()
+        assert self.metrics_logger is not None
 
         step = self.start_step
         if step >= self.cfg.max_steps:
@@ -1090,14 +1130,14 @@ class SubtitleTrainer:
                     break
 
             checkpoint = {
-                "config": self.cfg.__dict__,
+                "config": config_to_dict(self.cfg),
                 "model_state": self.model.state_dict(),
                 "optimizer_state": self.optimizer.state_dict(),
                 "step": step,
             }
-            torch.save(checkpoint, self.save_path)
             if self.run_checkpoint_path is not None:
-                torch.save(checkpoint, self.run_checkpoint_path)
+                save_checkpoint(self.run_checkpoint_path, checkpoint)
+            save_checkpoint(self.save_path, checkpoint)
             print(f"Saved checkpoint to {self.save_path}")
             if self.run_checkpoint_path is not None:
                 print(f"Run-specific checkpoint: {self.run_checkpoint_path}")
@@ -1309,6 +1349,17 @@ def parse_args() -> Config:
     args = parser.parse_args()
 
     cfg = Config()
+    checkpoint = args.resume_checkpoint
+    if checkpoint is None and args.resume_run_dir is not None:
+        checkpoint = args.resume_run_dir / "checkpoint.pt"
+    if checkpoint is not None:
+        # Restore architecture/data defaults first. Explicit CLI flags win.
+        saved = load_checkpoint(checkpoint)
+        cfg = config_from_dict(saved.get("config", {}))
+        del saved
+        cfg.resume_checkpoint = checkpoint
+        cfg.resume_run_dir = args.resume_run_dir
+        cfg.run_name = args.resume_run_dir.name if args.resume_run_dir else None
     if args.arch_preset is not None:
         apply_arch_preset(cfg, args.arch_preset)
     if args.data_dir is not None:
