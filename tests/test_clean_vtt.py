@@ -67,3 +67,33 @@ NOTEBOOK
                     clean_vtt.main(args)
                 self.assertEqual(ex.exception.code, 2)
         pipeline.assert_not_called()
+
+    def test_colliding_transcripts_stop_before_any_conversion(self):
+        for name in ("first.vtt", "same.VTT", "same.vtt"):
+            (self.source / name).write_text(name, encoding="utf-8")
+        self.target.mkdir()
+        previous = self.target / "same.txt"
+        previous.write_text("already cleaned", encoding="utf-8")
+        errors = io.StringIO()
+        # Simulate both input paths even on case-insensitive filesystems.
+        files = [self.source / name for name in ("first.vtt", "same.VTT", "same.vtt")]
+        with patch.object(Path, "iterdir", return_value=iter(files)), redirect_stderr(errors):
+            with self.assertRaises(SystemExit) as ex:
+                clean_vtt.main(["--source-dir", str(self.source), "--target-dir", str(self.target)])
+        self.assertEqual(ex.exception.code, 2)
+        self.assertIn("same.txt", errors.getvalue())
+        self.assertEqual(previous.read_text(encoding="utf-8"), "already cleaned")
+        self.assertFalse((self.target / "first.txt").exists())
+
+    def test_sync_checks_existing_and_planned_names_before_moving(self):
+        channel = self.source / "news" / "subtitles"
+        channel.mkdir(parents=True)
+        for name in ("first.vtt", "last.vtt"):
+            (channel / name).write_text(name, encoding="utf-8")
+        self.target.mkdir()
+        (self.target / "news__last.VTT").write_text("existing", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "news__last.txt"):
+            clean_vtt.sync_channel_vtts(self.source, self.target)
+        self.assertTrue((channel / "first.vtt").exists())
+        self.assertTrue((channel / "last.vtt").exists())
+        self.assertFalse((self.target / "news__first.vtt").exists())

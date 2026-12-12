@@ -89,6 +89,31 @@ def clean_line(raw: str) -> str | None:
     return text
 
 
+class TranscriptCollision(ValueError):
+    """Two distinct subtitle names would produce the same transcript."""
+
+
+def subtitle_files(directory: Path) -> list[Path]:
+    if not directory.exists():
+        return []
+    return sorted(
+        path for path in directory.iterdir() if path.is_file() and path.suffix.lower() == ".vtt"
+    )
+
+
+def check_destinations(files: list[Path], name_prefix: str = "") -> None:
+    sources: dict[Path, Path] = {}
+    for path in files:
+        output = Path(f"{name_prefix}{path.stem}.txt")
+        previous = sources.get(output)
+        if previous is not None and previous.name != path.name:
+            raise TranscriptCollision(
+                f"Les fichiers {previous.name!r} et {path.name!r} produisent tous deux "
+                f"{output.name!r}. Renommez l’un des fichiers avant la conversion."
+            )
+        sources[output] = path
+
+
 def convert_file(
     vtt_path: Path,
     target_dir: Path = PLAIN_SUBTITLE_DIR,
@@ -124,16 +149,8 @@ def convert_directory(
 
     source_dir = Path(source_dir)
     target_dir = Path(target_dir)
-    if not source_dir.exists():
-        return {
-            "source_dir": str(source_dir),
-            "target_dir": str(target_dir),
-            "converted_files": 0,
-            "total_vtt": 0,
-        }
-    vtt_files = sorted(
-        path for path in source_dir.iterdir() if path.is_file() and path.suffix.lower() == ".vtt"
-    )
+    vtt_files = subtitle_files(source_dir)
+    check_destinations(vtt_files, name_prefix)
     bar = make_progress(len(vtt_files), desc=f"Nettoyage {source_dir.name}")
     converted = 0
     for vtt_file in vtt_files:
@@ -176,7 +193,6 @@ def sync_channel_vtts(
     destination: Path = RAW_SUBTITLE_DIR,
 ) -> dict[str, object]:
     destination = Path(destination)
-    destination.mkdir(parents=True, exist_ok=True)
     moved = 0
     skipped = 0
     per_channel: dict[str, int] = {}
@@ -186,6 +202,11 @@ def sync_channel_vtts(
         for vtt_path in sorted(subtitles_dir.glob("*.vtt")):
             tasks.append((slug, vtt_path))
 
+    # The global pipeline moves channel files before it converts the raw directory.
+    # Check that combined set first so even an early move cannot precede a collision.
+    incoming = [destination / f"{slug}__{path.name}" for slug, path in tasks]
+    check_destinations(subtitle_files(destination) + incoming)
+    destination.mkdir(parents=True, exist_ok=True)
     bar = make_progress(len(tasks), desc="Synchronisation VTT", leave=False)
 
     for slug, vtt_path in tasks:
@@ -267,12 +288,18 @@ def main(argv: list[str] | None = None) -> None:
             parser.error("Indiquez --source-dir et --target-dir ensemble.")
         if not args.source_dir.is_dir():
             parser.error("Le dossier source est introuvable.")
-        summary = convert_directory(args.source_dir, args.target_dir)
+        try:
+            summary = convert_directory(args.source_dir, args.target_dir)
+        except TranscriptCollision as error:
+            parser.error(str(error))
         print(f"Nettoyage terminé: {summary['converted_files']} fichiers convertis.")
         return
 
     started = datetime.now(timezone.utc)
-    summaries = convert_all_sources()
+    try:
+        summaries = convert_all_sources()
+    except TranscriptCollision as error:
+        parser.error(str(error))
     converted = summaries.get("total_converted", 0)
     print(f"Nettoyage terminé: {converted} fichiers convertis.")
     try:
